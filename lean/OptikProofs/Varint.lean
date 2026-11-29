@@ -19,13 +19,13 @@ namespace OptikProofs.Varint
 
 /-- The bytes `put_varint` writes for one value. -/
 def encode (v : BitVec 64) : List (BitVec 8) :=
-  if h : v < 0x80 then [v.setWidth 8]
+  if _h : v < 0x80 then [v.setWidth 8]
   else ((v ||| 0x80).setWidth 8) :: encode (v >>> 7)
 termination_by v.toNat
 decreasing_by
-  rw [BitVec.lt_def] at h
+  rw [BitVec.lt_def] at _h
   simp only [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
-  simp at h
+  simp at _h
   omega
 
 /-- The reader's `get`, from bit `shift` on with the bits read so far in `acc`.

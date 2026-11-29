@@ -14,7 +14,7 @@ from pathlib import Path
 import measure
 import memcap
 from diagnostics import DETAIL_CHARS
-from small_common import BIN, TEMP_DIR
+from small_common import BIN, TEMP_DIR, optik_stale
 from units import BYTES_PER_GIB, BYTES_PER_MIB, KIB_PER_MIB
 
 # This package is one level below bench/, which holds the sibling modules and scripts.
@@ -349,19 +349,10 @@ def environment(out):
 
 def check_optik_fresh():
     """Refuse to benchmark an optik binary older than any of its sources, since a stale build would be measured and reported as the current code."""
-    exe = BIN["optik"]
-    srcs = [
-        os.path.join(root, fname)
-        for top in ("src", "include", "tools/src")
-        for root, _, files in os.walk(os.path.join(ROOT, top))
-        for fname in files
-        if fname.endswith((".rs", ".cpp", ".hpp", ".h"))
-    ] + [os.path.join(ROOT, name) for name in ("build.rs", "Cargo.toml")]
-    newest = max(srcs, key=os.path.getmtime)
-    if not os.path.exists(exe) or os.path.getmtime(exe) < os.path.getmtime(newest):
-        sys.exit(
-            f"error: {exe} is older than {os.path.relpath(newest, ROOT)}: run `cargo build --release` first"
-        )
+    newest = optik_stale()
+
+    if newest:
+        sys.exit(f"error: {BIN['optik']} is older than {newest}: run `cargo build --release` first")
 
 
 def build_wfab(out_dir):

@@ -7,16 +7,19 @@ Allowed are propext, Classical.choice and Quot.sound, plus the `_native.bv_decid
 Those record that Lean's compiled checker verified each SAT certificate, because the kernel cannot evaluate 64-bit words directly.
 A theorem that uses one of those theorems inherits its native axioms, which is allowed, but a native axiom from any other theorem is not.
 
-Run it from lean/ as python3 audit.py, with lake on PATH from elan or pixi.
+Run it from lean/ as python3 audit.py.
+lake is taken from PATH, with ~/.elan/bin as the fallback.
 """
 
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
+ELAN_LAKE = pathlib.Path.home() / ".elan" / "bin" / "lake"
 STANDARD = {"propext", "Classical.choice", "Quot.sound"}
 # The theorems that call bv_decide.
 # A new bv_decide proof fails the audit until its theorem is added here.
@@ -36,6 +39,16 @@ NATIVE_SOURCES = {
     "OptikProofs.Bpm.carry",
 }
 NATIVE_MARK = "._native.bv_decide."
+
+
+def lake():
+    """The lake to run, exiting with the install hint when neither PATH nor ~/.elan/bin has one."""
+    found = shutil.which("lake") or (str(ELAN_LAKE) if ELAN_LAKE.exists() else None)
+
+    if found is None:
+        sys.exit("audit: lake not found on PATH or in ~/.elan/bin. Install elan as README.md's Formal proofs section shows")
+
+    return found
 
 
 def theorem_names():
@@ -58,7 +71,7 @@ def main():
         handle.write("import OptikProofs\n" + "".join(f"#print axioms {name}\n" for name in names))
         script = pathlib.Path(handle.name)
     try:
-        out = subprocess.run(["lake", "env", "lean", str(script)], cwd=HERE, capture_output=True, text=True, check=False)
+        out = subprocess.run([lake(), "env", "lean", str(script)], cwd=HERE, capture_output=True, text=True, check=False)
     finally:
         script.unlink()
     report = out.stdout + out.stderr

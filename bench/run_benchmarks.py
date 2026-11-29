@@ -29,6 +29,7 @@ import genomes
 import hw
 import report as results_file
 from units import SECONDS_PER_MINUTE
+from small_common import optik_stale
 
 # Fetched into temp/genomes/ by bench/genomes.py before a bench that reads it runs
 ECOLI = os.path.join(genomes.DEST, genomes.GENOMES["ecoli"][0])
@@ -45,8 +46,29 @@ def exe(name):
 
 
 def path(target):
-    """True when the file or directory `p` exists."""
+    """True when the file or directory `target` exists."""
     return os.path.exists(target)
+
+
+def optik_current():
+    """True when target/release/optik exists and is newer than every source compiled into it."""
+    return optik_stale() is None
+
+
+def flag_stale_optik():
+    """Prints one line naming the newer source when the optik binary exists but is out of date."""
+    newest = optik_stale()
+
+    if newest and path(OPTIK):
+        print(
+            f"[stale] {os.path.relpath(OPTIK, ROOT)} is older than {newest}, "
+            "so every bench that runs optik is skipped until `cargo build --release`",
+            flush=True,
+        )
+
+
+# The need of every bench that runs target/release/optik.
+OPTIK_NEED = (optik_current, "an optik build newer than its sources", "cargo build --release")
 
 
 # Each bench names its script and arguments, the shared flags it takes, what it needs as (check, what, how to get it), the results-file sections it writes, and the wall time of its last full run on a 16-CPU, 31 GiB machine (temp/audit/chain.log and temp/run_benchmarks/validations.log, 2026-10-23), where one was timed.
@@ -56,7 +78,7 @@ BENCHES = {
         "flags": (),
         "what": "Correctness suite: exact equality with SSHash, Cuttlefish, Bifrost, KMC and "
         "minimap2 oracles, kernel stress tests, SAM conventions and error paths",
-        "needs": [(lambda: path(OPTIK), "optik", "cargo build --release")],
+        "needs": [OPTIK_NEED],
         "sections": "runs (pass or fail; details in its log)",
         "time": "28 min",
     },
@@ -66,7 +88,7 @@ BENCHES = {
         "what": "optik against SSHash, SBWT, FMSI, Cuttlefish, Bifrost, minimap2 and wfmash on "
         "small genomes, every output verified",
         "needs": [
-            (lambda: path(OPTIK), "optik", "cargo build --release"),
+            OPTIK_NEED,
             (lambda: exe("hyperfine"), "hyperfine", "see README, Install"),
             (lambda: path(MINIMAP2), "the compared tools", "bench/build_tools.sh"),
         ],
@@ -78,7 +100,7 @@ BENCHES = {
         "flags": ("--threads",),
         "what": "Every published dataset on a prefix of its input: each tool builds and "
         "queries, and the query tools agree",
-        "needs": [(lambda: path(OPTIK), "optik", "cargo build --release")],
+        "needs": [OPTIK_NEED],
         "sections": "published_smoke",
         "time": "6 min",
     },
@@ -94,6 +116,7 @@ BENCHES = {
         "what": "The papers' own datasets and protocols for SSHash, SBWT, FMSI, Cuttlefish, "
         "GGCAT, minimap2, BWA-MEM, Winnowmap and BiWFA",
         "needs": [
+            OPTIK_NEED,
             (
                 lambda: path(os.path.join(ROOT, "temp", "published_sets")),
                 "the published datasets",
@@ -108,6 +131,7 @@ BENCHES = {
         "flags": ("--warmup", "--runs", "--threads"),
         "what": "Index, graph and mapping cost of every tool on E. coli, chr21 and chr1",
         "needs": [
+            OPTIK_NEED,
             (
                 lambda: path(os.path.join(SCALING, "chr21.fa")),
                 "chr21 and chr1",
@@ -122,7 +146,7 @@ BENCHES = {
         "flags": ("--warmup", "--runs", "--threads"),
         "what": "optik dbruijn against Cuttlefish, GGCAT and Bifrost on read sets, GRCh38 and "
         "a gut metagenome",
-        "needs": [(lambda: path(OPTIK), "optik", "cargo build --release")],
+        "needs": [OPTIK_NEED],
         "sections": "dbg",
         "time": "",
     },
@@ -138,6 +162,7 @@ BENCHES = {
         "flags": ("--warmup", "--runs", "--threads"),
         "what": "Short-read accuracy per MAPQ decile on wgsim reads, scored by wgsim_eval.pl",
         "needs": [
+            OPTIK_NEED,
             (
                 lambda: exe("wgsim") and exe("wgsim_eval.pl"),
                 "wgsim",
@@ -161,7 +186,7 @@ BENCHES = {
         "flags": ("--threads",),
         "what": "Paired-end mapping: placement, proper-pair flags, TLEN, mate fields and "
         "samtools/Picard downstream checks",
-        "needs": [(lambda: exe("samtools"), "samtools", "see README, Install")],
+        "needs": [OPTIK_NEED, (lambda: exe("samtools"), "samtools", "see README, Install")],
         "sections": "paired",
         "time": "",
     },
@@ -177,7 +202,7 @@ BENCHES = {
         "flags": ("--threads",),
         "what": "MAPQ calibration of optik on fresh simulated short and long reads of a "
         "repeat-rich genome",
-        "needs": [(lambda: path(OPTIK), "optik", "cargo build --release")],
+        "needs": [OPTIK_NEED],
         "sections": "mapq_multi",
         "time": "",
     },
@@ -192,6 +217,7 @@ BENCHES = {
         "flags": ("--threads",),
         "what": "MAPQ of real HG002 read mates anchored by a uniquely placed partner",
         "needs": [
+            OPTIK_NEED,
             (
                 lambda: False,
                 "--ref, --r1 and --r2 after --",
@@ -212,6 +238,7 @@ BENCHES = {
         "flags": ("--threads",),
         "what": "Germline variants called from each mapper's SAM against the GIAB benchmark",
         "needs": [
+            OPTIK_NEED,
             (
                 lambda: False,
                 "--ref, --r1, --r2, --truth-vcf and --truth-bed after --",
@@ -250,6 +277,8 @@ def missing(bench, extra):
 
 def cmd_list():
     """Prints every bench with what it does, what it needs and the section it writes."""
+    flag_stale_optik()
+
     for name, bench in BENCHES.items():
         print(f"{name}")
         print(f"  {bench['what']}")
@@ -274,6 +303,7 @@ def cmd_run(args, extra):
             if bad
             else "name benches with --only or use --all"
         )
+    flag_stale_optik()
     os.makedirs(WORK, exist_ok=True)
     # Benches of earlier invocations keep their rows, and a bench run again replaces its own.
     earlier = []

@@ -17,6 +17,7 @@ import os
 import random
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -865,10 +866,25 @@ def check_graph_modes(fx):
 
 
 def check_io_edge_cases(fx):
-    """Covers writing to a full disk, output into a closed pipe and input from stdin."""
-    optik, tmp_dir, ref, rfa, truth = fx.optik, fx.tmp_dir, fx.ref, fx.rfa, fx.truth
+    """Covers writing to a full disk."""
+    optik, tmp_dir, ref, rfa = fx.optik, fx.tmp_dir, fx.ref, fx.rfa
     print("== full disk, closed pipes, stdin")
     spss_idx = os.path.join(tmp_dir, "i.spss")
+
+    # Without the character device, `-o /dev/full` run as root creates a regular file in /dev and every write to it succeeds.
+    try:
+        is_device = stat.S_ISCHR(os.stat("/dev/full").st_mode)
+    except FileNotFoundError:
+        is_device = False
+
+    if not is_device:
+        check(
+            "/dev/full is the ENOSPC character device, so the full-disk checks can run",
+            False,
+            "restore it with: rm -f /dev/full && mknod -m 666 /dev/full c 1 7",
+        )
+        return
+
     # Every writer must fail loudly on a full disk (/dev/full, ENOSPC), index saves included, since the FM save used to return success.
     # Writing to /dev/full fails on the first flush, which must give exit 1 and an error rather than a crash or a core dump.
     for cmd in (
@@ -911,6 +927,12 @@ def check_io_edge_cases(fx):
         proc.returncode == 1 and "writing to stdout failed" in proc.stderr,
         f"exit {proc.returncode}",
     )
+
+
+def check_pipes_and_stdin(fx):
+    """Covers output into a closed pipe and input from stdin."""
+    optik, tmp_dir, ref, rfa, truth = fx.optik, fx.tmp_dir, fx.ref, fx.rfa, fx.truth
+    spss_idx = os.path.join(tmp_dir, "i.spss")
     # A pipe closed by | head ends quietly, as C tools do.
     proc = subprocess.run(
         f"'{optik}' map -r '{ref}' -q '{rfa}' | head -1",
@@ -1099,7 +1121,7 @@ def main():
     tmp_dir = tempfile.mkdtemp(prefix="optik_cli_")
     try:
         fx = make_fixtures(optik, tmp_dir, rng)
-        for section in (check_query, check_dbruijn, check_map, check_inputs_and_read_groups, check_paired_end, check_graph_modes, check_io_edge_cases, check_errors):
+        for section in (check_query, check_dbruijn, check_map, check_inputs_and_read_groups, check_paired_end, check_graph_modes, check_io_edge_cases, check_pipes_and_stdin, check_errors):
             section(fx)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

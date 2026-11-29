@@ -839,12 +839,16 @@ if command -v pixi >/dev/null 2>&1; then
     LEAN_RUN=(pixi run)
 elif command -v lake >/dev/null 2>&1; then
     LEAN_RUN=(env)
+# A shell that never read elan's profile change has no ~/.elan/bin on PATH, though lake is installed there.
+elif [ -x "$HOME/.elan/bin/lake" ]; then
+    export PATH="$HOME/.elan/bin:$PATH"
+    LEAN_RUN=(env)
 else
     LEAN_RUN=()
 fi
 
 if [ ${#LEAN_RUN[@]} -eq 0 ]; then
-    skip "Lean proofs and vectors (step 12)" "neither pixi nor lake found"
+    skip "Lean proofs and vectors (step 12)" "neither pixi nor lake found on PATH or in ~/.elan/bin"
 else
     LEAN_VECTORS="$(mktemp -d)"
     if (cd "$LEAN_DIR" && "${LEAN_RUN[@]}" lake build >/dev/null && "${LEAN_RUN[@]}" python3 audit.py \

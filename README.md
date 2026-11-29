@@ -26,7 +26,7 @@ The packages below provide them.
 
 | Platform | Packages |
 |---|---|
-| Debian, Ubuntu | `sudo apt install build-essential cmake zlib1g-dev git curl` |
+| Debian, Ubuntu | `sudo apt install build-essential cmake zlib1g-dev git curl ca-certificates` |
 | Fedora, RHEL 10 | `sudo dnf install gcc-c++ make cmake zlib-ng-compat-devel libgomp git curl` |
 | RHEL 9 | `sudo dnf install gcc-c++ make cmake zlib-devel libgomp git curl` |
 | Arch | `sudo pacman -S --needed base-devel cmake zlib-ng-compat git curl` |
@@ -154,15 +154,15 @@ For the following uses, another tool is the better choice.
 
 ## Benchmarks and validation
 
-The scripts in `bench/` also need Python 3, hyperfine, Java 17 or newer for Picard, and the libraries the compared programs compile against.
+The scripts in `bench/` also need Python 3, hyperfine, GNU time for peak memory, Java 17 or newer for Picard, and the libraries the compared programs compile against.
 
 | Platform | Packages |
 |---|---|
-| Debian, Ubuntu | `sudo apt install python3 hyperfine cmake autoconf automake pkg-config libbz2-dev liblzma-dev libncurses-dev libcurl4-openssl-dev libboost-all-dev libglpk-dev libgsl-dev libdeflate-dev perl openjdk-17-jre-headless samtools bcftools bwa` |
-| Fedora, RHEL | `sudo dnf install python3 hyperfine cmake autoconf automake bzip2-devel xz-devel ncurses-devel libcurl-devel boost-devel glpk-devel gsl-devel libdeflate-devel perl java-25-openjdk-headless samtools bcftools bwa` |
-| Arch | `sudo pacman -S --needed python hyperfine cmake bzip2 xz ncurses curl boost glpk gsl libdeflate perl jre-openjdk-headless` |
-| openSUSE | `sudo zypper install python3 hyperfine cmake autoconf automake libbz2-devel xz-devel ncurses-devel libcurl-devel boost-devel glpk-devel gsl-devel libdeflate-devel perl java-21-openjdk-headless` |
-| Nix | `nix-shell -p python3 hyperfine cmake autoconf automake bzip2 xz ncurses curl boost glpk gsl libdeflate perl jdk21_headless samtools bcftools bwa rustc cargo gcc git '(zlib-ng.override { withZlibCompat = true; })'` |
+| Debian, Ubuntu | `sudo apt install python3 hyperfine time gawk ca-certificates cmake autoconf automake pkg-config libssl-dev libbz2-dev liblzma-dev libncurses-dev libcurl4-openssl-dev libboost-all-dev libglpk-dev libgsl-dev libdeflate-dev perl openjdk-17-jre-headless samtools bcftools bwa` |
+| Fedora, RHEL | `sudo dnf install python3 hyperfine time diffutils pkgconf-pkg-config openssl-devel cmake autoconf automake bzip2-devel xz-devel ncurses-devel libcurl-devel boost-devel glpk-devel gsl-devel libdeflate-devel perl java-25-openjdk-headless samtools bcftools bwa` |
+| Arch | `sudo pacman -S --needed python hyperfine time cmake bzip2 xz ncurses curl boost glpk gsl libdeflate perl jre-openjdk-headless` |
+| openSUSE | `sudo zypper install python3 hyperfine time diffutils pkgconf-pkg-config libopenssl-devel cmake autoconf automake libbz2-devel xz-devel ncurses-devel libcurl-devel boost-devel glpk-devel gsl-devel libdeflate-devel perl java-21-openjdk-headless` |
+| Nix | `nix-shell -p python3 hyperfine time gawk diffutils pkg-config openssl cmake autoconf automake bzip2 xz ncurses curl boost glpk gsl libdeflate perl jdk21_headless samtools bcftools bwa rustc cargo gcc git '(zlib-ng.override { withZlibCompat = true; })'` |
 
 Before any bench runs, build the compared tools and download the genomes and datasets.
 
@@ -220,7 +220,8 @@ Building it needs Doxygen, Graphviz for the call graphs, and Python 3 with `venv
 RHEL ships `doxygen` in the CodeReady Builder repository, which `sudo dnf config-manager --set-enabled crb` turns on.
 Sphinx and Breathe are not taken from the system.
 The first build installs the versions pinned in `docs/requirements.txt` into `docs/.venv`, because Breathe 5.1 still fails on namespaces under Sphinx 9.
-myst-parser in that venv renders the Lean page straight from the `.lean` files, so the docs build does not need Lean.
+`docs/lean_docs.py` reads the `.lean` files as text, so the docs build does not need Lean.
+myst-parser, installed in the same venv, renders their Markdown docstrings.
 
 ```bash
 docs/build.sh                                      # Doxygen, Sphinx, then cargo doc
@@ -278,17 +279,18 @@ No distribution packages Lean 4.33.0, so elan installs it.
 
 | Platform | Packages |
 |---|---|
-| Debian, Ubuntu | `sudo apt install git curl python3`, then the elan installer below |
-| Fedora, RHEL | `sudo dnf install git curl python3`, then the elan installer below |
+| Debian, Ubuntu | `sudo apt install git curl ca-certificates tar gzip python3`, then the elan installer below |
+| Fedora, RHEL | `sudo dnf install git curl tar gzip python3`, then the elan installer below |
 | Arch | `sudo pacman -S --needed git curl python elan-lean` |
-| openSUSE | `sudo zypper install git curl python3`, then the elan installer below |
+| openSUSE | `sudo zypper install git curl tar gzip python3`, then the elan installer below |
 | Nix | `nix-shell -p git curl python3 elan` |
 
 ```bash
 curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
-. "$HOME/.elan/env"
+grep -qs '.elan/bin' ~/.bashrc || echo 'export PATH="$HOME/.elan/bin:$PATH"' >> ~/.bashrc
+export PATH="$HOME/.elan/bin:$PATH"
+command -v lake    # prints ~/.elan/bin/lake once elan is installed
 ```
-
 The first `lake` command in `lean/` downloads the Lean version named in `lean/lean-toolchain`.
 
 ```bash
