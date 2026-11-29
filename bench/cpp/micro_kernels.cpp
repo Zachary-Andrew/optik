@@ -8,6 +8,7 @@
 //   (the calibration kernels are straight-line blocks of 64 operations)
 //   chase_l1         dependent loads in a ring half the size of the L1D, i.e. the L1 load-to-use latency
 //   chase_dram       dependent loads in a random ring of at least 1 GB and 32 times the last-level cache, i.e. DRAM latency, with about 1 L1D and 1 LLC miss per op
+//                    (the rings are on huge pages, because on 4 KB pages every load also walks the page tables, whose reads miss L1D too)
 // optik's kernels follow (k = 31), each at a cache-resident and a DRAM-resident size (_cache and _dram, where --quick runs only _cache).
 // Every size comes from the cache sizes of the CPU the run is pinned to, read from sysfs, which any user may read, so the cases mean the same on any machine.
 //   spss_lookup_pos / _neg   SpssCore::contains on random present or absent k-mers
@@ -31,6 +32,7 @@
 #include "bpm_edit.hpp"
 #include "cache_info.hpp"
 #include "fm_index.hpp"
+#include "hugepage.hpp"
 #include "kmer.hpp"
 #include "phobic_mphf.hpp"
 #include "spss_core.hpp"
@@ -148,7 +150,7 @@ int main(int argc, char** argv) {
         std::vector<uint64_t> perm(num_lines);
         for (std::size_t i = 0; i < num_lines; ++i) perm[i] = i;
         std::shuffle(perm.begin(), perm.end(), rng);
-        std::vector<uint64_t> next(num_lines * kWordsPerLine, 0);              // one pointer per 64-byte line
+        HugeVec<uint64_t> next(num_lines * kWordsPerLine, 0);                  // one pointer per 64-byte line
         for (std::size_t i = 0; i < num_lines; ++i) next[perm[i] * kWordsPerLine] = perm[(i + 1) % num_lines] * kWordsPerLine;
         return next;
     };

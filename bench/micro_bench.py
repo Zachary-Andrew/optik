@@ -34,6 +34,8 @@ DEFAULT_RUNS = 31
 # lines of a failed build's or run's stderr kept
 STDERR_TAIL_LINES = 6
 
+# The kernel's THP mode, whose bracketed entry is the one in force.
+THP_SETTING = "/sys/kernel/mm/transparent_hugepage/enabled"
 CALIBRATION = {
     # kernel -> [(metric, lo, hi), ...]
     "nop": [("instructions", 1.0, 1.06)],
@@ -147,6 +149,12 @@ def evaluate(rows, returncode=0, stderr="", quick=False):
         res["reason"] = "calibration failed: " + ", ".join(
             kernel for kernel, verdict in res["calibration"].items() if not verdict["pass"]
         )
+    # chase_dram needs huge pages, which THP "never" refuses even to the rings that ask for them.
+    if not res["calibration"].get("chase_dram", {"pass": True})["pass"]:
+        try:
+            res["reason"] += f" (transparent_hugepage {Path(THP_SETTING).read_text().strip()})"
+        except OSError:
+            res["reason"] += " (transparent_hugepage ?)"
     return res
 
 

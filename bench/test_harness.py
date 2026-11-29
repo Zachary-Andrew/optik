@@ -857,14 +857,21 @@ class MachineLimits(unittest.TestCase):
         import thread_check
 
         # Two threads each on a CPU for the whole 0.1 s, sampled every 10 ms: 2 CPUs busy.
-        two = [(i / 100, {1: i * 10**7, 2: i * 10**7}) for i in range(11)]
+        two = [((i / 100, i / 100), {1: i * 10**7, 2: i * 10**7}) for i in range(11)]
         self.assertAlmostEqual(thread_check.peak_busy(two, 0.05), 2.0)
         # A third thread that is runnable but never gets a CPU adds nothing.
         idle = [(when, {**on_cpu, 3: 0}) for when, on_cpu in two]
         self.assertAlmostEqual(thread_check.peak_busy(idle, 0.05), 2.0)
         # A thread exiting mid-run loses its last share, never inflating the result.
-        gone = [(when, on_cpu if when < 0.05 else {1: on_cpu[1]}) for when, on_cpu in two]
+        gone = [(when, on_cpu if when[0] < 0.05 else {1: on_cpu[1]}) for when, on_cpu in two]
         self.assertLessEqual(thread_check.peak_busy(gone, 0.05), 2.0)
+        # One busy thread whose sampler a VPS host pauses for 0.3 s between a read and its timestamp still counts as 1 CPU.
+        paused, start = [], 0.0
+        for i in range(60):
+            end = start + (0.3 if i == 5 else 0)
+            paused.append(((start, end), {1: int(start * 10**9)}))
+            start = end + 0.01
+        self.assertLessEqual(thread_check.peak_busy(paused, 0.05), 1.0 + 1e-9)
 
     def test_default_cap_fits_the_machine(self):
         mem = hw.mem_bytes()

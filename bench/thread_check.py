@@ -117,9 +117,11 @@ def running(pids):
 
 def peak_busy(samples, window):
     """Highest CPU time per wall second of the tree over any span of at least
-    @window seconds, from (time, on-CPU ns per thread) samples.
+    @window seconds, from ((time before, time after) the scan, on-CPU ns per thread) samples.
 
-    A thread's time counts from the sample it first appears in, and the time a thread used between its last sample and its exit is lost, which can only lower the result."""
+    A thread's time counts from the sample it first appears in, and the time a thread used between its last sample and its exit is lost, which can only lower the result.
+    A span runs from the start of its first scan to the end of its last, so the reads always fall inside it.
+    On a VPS the host can pause the sampler between a read and its timestamp, and a span measured between timestamps then gets CPU time from before it began."""
     times, cum, prev, total = [], [], {}, 0
     for when, on_cpu in samples:
         for tid, cpu_ns in on_cpu.items():
@@ -129,16 +131,16 @@ def peak_busy(samples, window):
         cum.append(total)
     best, j = 0.0, 0
     for i in range(len(times)):
-        while j < len(times) and times[j] - times[i] < window:
+        while j < len(times) and times[j][1] - times[i][0] < window:
             j += 1
         if j == len(times):
             break
-        best = max(best, (cum[j] - cum[i]) / NS_PER_SECOND / (times[j] - times[i]))
+        best = max(best, (cum[j] - cum[i]) / NS_PER_SECOND / (times[j][1] - times[i][0]))
     return best
 
 
 def cpu_of(cmd, errf):
-    """Run cmd and return (exit code, wall s, user + system s of the whole tree, samples of (time, tasks in state R, on-CPU ns per thread), stderr).
+    """Run cmd and return (exit code, wall s, user + system s of the whole tree, samples of ((time before, time after) the scan, tasks in state R, on-CPU ns per thread), stderr).
     wait4's rusage includes the children the command reaped."""
     start = time.monotonic()
     pid = os.fork()
@@ -156,8 +158,9 @@ def cpu_of(cmd, errf):
         done, status, rusage = os.wait4(pid, os.WNOHANG)
         if done:
             break
+        before = time.monotonic()
         n_running, on_cpu = running(tree(pid))
-        samples.append((time.monotonic(), n_running, on_cpu))
+        samples.append(((before, time.monotonic()), n_running, on_cpu))
         time.sleep(SAMPLE_S)
     wall = time.monotonic() - start
     code = os.waitstatus_to_exitcode(status)

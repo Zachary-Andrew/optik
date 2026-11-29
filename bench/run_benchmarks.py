@@ -67,6 +67,24 @@ def flag_stale_optik():
         )
 
 
+# The CPU's PMU, which a VPS host may not pass through, and the setting that lets a normal user open its counters.
+PMU_DEVICE = "/sys/bus/event_source/devices/cpu"
+PERF_PARANOID = "/proc/sys/kernel/perf_event_paranoid"
+# Above 2, perf_event_open refuses user-space counters to everyone but root.
+MAX_PERF_PARANOID = 2
+
+
+def perf_counters():
+    """True when the CPU's hardware counters are exposed and a process may open them."""
+    try:
+        with open(PERF_PARANOID) as handle:
+            paranoid = int(handle.read())
+    except (OSError, ValueError):
+        return False
+
+    return path(PMU_DEVICE) and (paranoid <= MAX_PERF_PARANOID or os.geteuid() == 0)
+
+
 # The need of every bench that runs target/release/optik.
 OPTIK_NEED = (optik_current, "an optik build newer than its sources", "cargo build --release")
 
@@ -253,7 +271,12 @@ BENCHES = {
         "flags": (),
         "what": "Hardware counters per operation of optik's hot kernels, with calibration",
         "needs": [
-            (lambda: exe("g++") or exe("c++"), "a C++ compiler", "see README, Install")
+            (lambda: exe("g++") or exe("c++"), "a C++ compiler", "see README, Install"),
+            (
+                perf_counters,
+                "hardware performance counters",
+                f"a host whose PMU is exposed, with {PERF_PARANOID} at most {MAX_PERF_PARANOID}",
+            ),
         ],
         "sections": "micro",
         "time": "",
