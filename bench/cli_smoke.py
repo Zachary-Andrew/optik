@@ -11,16 +11,20 @@ Usage: python3 bench/cli_smoke.py [--optik target/release/optik]
 """
 
 import argparse
+import contextlib
 import gzip
 import json
 import os
 import random
 import re
+import resource
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,6 +42,8 @@ from sam_spec import (
 
 # seconds before one optik run counts as hung
 RUN_TIMEOUT_S = 600
+# seconds the FIFO reader may take after the writer exits, when every byte has already arrived
+FIFO_DRAIN_TIMEOUT_S = 10
 # k of the brute-force k-mer oracles and of the smoke indexes
 SMOKE_K = 31
 # share of pairs that must be flagged proper (0x2)
@@ -866,31 +872,24 @@ def check_graph_modes(fx):
 
 
 def check_io_edge_cases(fx):
-    """Covers writing to a full disk."""
-    optik, tmp_dir, ref, rfa = fx.optik, fx.tmp_dir, fx.ref, fx.rfa
+    """Covers writing to a full disk, output into a closed pipe and input from stdin."""
+    optik, tmp_dir, ref, rfa, truth = fx.optik, fx.tmp_dir, fx.ref, fx.rfa, fx.truth
     print("== full disk, closed pipes, stdin")
     spss_idx = os.path.join(tmp_dir, "i.spss")
+    full = os.path.join(tmp_dir, "full")
 
-    # Without the character device, `-o /dev/full` run as root creates a regular file in /dev and every write to it succeeds.
-    try:
-        is_device = stat.S_ISCHR(os.stat("/dev/full").st_mode)
-    except FileNotFoundError:
-        is_device = False
+    def full_disk():
+        """Child pre-exec hook under which no regular file can grow, as on a full disk."""
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (0, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
 
-    if not is_device:
-        check(
-            "/dev/full is the ENOSPC character device, so the full-disk checks can run",
-            False,
-            "restore it with: rm -f /dev/full && mknod -m 666 /dev/full c 1 7",
-        )
-        return
-
-    # Every writer must fail loudly on a full disk (/dev/full, ENOSPC), index saves included, since the FM save used to return success.
-    # Writing to /dev/full fails on the first flush, which must give exit 1 and an error rather than a crash or a core dump.
+    # Every writer must fail loudly on a full disk, index saves included, since the FM save used to return success.
+    # With RLIMIT_FSIZE at 0 and SIGXFSZ ignored, the first flush fails with EFBIG for root and other users alike.
+    # That must give exit 1 and an error rather than a crash or a core dump, without relying on the host's /dev/full.
     for cmd in (
-        [optik, "build-fm", "-i", ref, "-o", "/dev/full"],
-        [optik, "build-spss", "-i", ref, "-o", "/dev/full"],
-        [optik, "dbruijn", "-i", ref, "-c", "1", "-o", "/dev/full"],
+        [optik, "build-fm", "-i", ref, "-o", full],
+        [optik, "build-spss", "-i", ref, "-o", full],
+        [optik, "dbruijn", "-i", ref, "-c", "1", "-o", full],
         [
             optik,
             "dbruijn",
@@ -901,38 +900,53 @@ def check_io_edge_cases(fx):
             "-o",
             os.path.join(tmp_dir, "x.gfa"),
             "-s",
-            "/dev/full",
+            full,
         ],
-        [optik, "map", "-r", ref, "-q", rfa, "-o", "/dev/full"],
-        [optik, "query", "-i", spss_idx, "-q", rfa, "--ids", "/dev/full"],
+        [optik, "map", "-r", ref, "-q", rfa, "-o", full],
+        [optik, "query", "-i", spss_idx, "-q", rfa, "--ids", full],
     ):
-        proc = run(cmd)
+        proc = run(cmd, preexec_fn=full_disk)
         check(
-            f"full disk: {cmd[1]} {' '.join(cmd[-2:])} -> error exit 1",
+            f"full disk: {cmd[1]} {cmd[-2]} -> error exit 1",
             proc.returncode == 1
             and "error" in proc.stderr
             and "panicked" not in proc.stderr,
             f"exit {proc.returncode}: {proc.stderr.strip()[-DETAIL_CHARS:]}",
         )
-    with open("/dev/full", "w") as full:
+    with open(full, "w") as full_out:
         proc = subprocess.run(
             [optik, "query", "-i", spss_idx, "-q", rfa],
-            stdout=full,
+            stdout=full_out,
             stderr=subprocess.PIPE,
             text=True,
             check=False,
+            preexec_fn=full_disk,
         )
     check(
         "stdout on a full disk: error exit 1, no core dump",
         proc.returncode == 1 and "writing to stdout failed" in proc.stderr,
         f"exit {proc.returncode}",
     )
+    # An index saved to a named pipe must reach its reader and leave the pipe in place.
+    # Renaming a temp file over the path would replace it, which is how a root run once turned /dev/full into a plain file.
+    fifo = os.path.join(tmp_dir, "index.fifo")
+    os.mkfifo(fifo)
+    got = []
+    reader = threading.Thread(target=lambda: got.append(Path(fifo).read_bytes()), daemon=True)
+    reader.start()
+    proc = run([optik, "build-spss", "-i", ref, "-o", fifo])
 
+    # A writer that never opened the pipe leaves the reader blocked in open(), and a non-blocking open releases it.
+    if reader.is_alive() and stat.S_ISFIFO(os.stat(fifo).st_mode):
+        with contextlib.suppress(OSError):
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
 
-def check_pipes_and_stdin(fx):
-    """Covers output into a closed pipe and input from stdin."""
-    optik, tmp_dir, ref, rfa, truth = fx.optik, fx.tmp_dir, fx.ref, fx.rfa, fx.truth
-    spss_idx = os.path.join(tmp_dir, "i.spss")
+    reader.join(FIFO_DRAIN_TIMEOUT_S)
+    check(
+        "build-spss -o FIFO: the reader gets the index and the path is still a FIFO",
+        proc.returncode == 0 and bool(got and got[0]) and stat.S_ISFIFO(os.stat(fifo).st_mode),
+        f"exit {proc.returncode}, {len(got[0]) if got else 0} bytes read: {proc.stderr.strip()[-DETAIL_CHARS:]}",
+    )
     # A pipe closed by | head ends quietly, as C tools do.
     proc = subprocess.run(
         f"'{optik}' map -r '{ref}' -q '{rfa}' | head -1",
@@ -1121,7 +1135,7 @@ def main():
     tmp_dir = tempfile.mkdtemp(prefix="optik_cli_")
     try:
         fx = make_fixtures(optik, tmp_dir, rng)
-        for section in (check_query, check_dbruijn, check_map, check_inputs_and_read_groups, check_paired_end, check_graph_modes, check_io_edge_cases, check_pipes_and_stdin, check_errors):
+        for section in (check_query, check_dbruijn, check_map, check_inputs_and_read_groups, check_paired_end, check_graph_modes, check_io_edge_cases, check_errors):
             section(fx)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
