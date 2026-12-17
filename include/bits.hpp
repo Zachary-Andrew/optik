@@ -85,6 +85,36 @@ inline unsigned select_in_word(uint64_t word, unsigned rank) noexcept {
 /// Bytes needed to hold @p bits bits, rounded down, as the size estimates use it.
 constexpr inline uint64_t bits_to_bytes(uint64_t bits) noexcept { return bits / kBitsPerByte; }
 
+/// LEB128 varints, seven payload bits per byte with the high bit set while more bytes follow.
+inline constexpr unsigned kVarintPayloadBits = 7;
+inline constexpr uint8_t kVarintMore = 0x80, kVarintPayloadMask = 0x7F;
+/// A 64-bit value needs at most ceil(64 / 7) varint bytes.
+inline constexpr std::size_t kMaxVarintBytes = 10;
+
+/// Writes @p value as a varint at @p out and returns the position after it.
+inline uint8_t* put_varint(uint8_t* out, uint64_t value) noexcept {
+    while (value >= kVarintMore) { *out++ = static_cast<uint8_t>(value | kVarintMore); value >>= kVarintPayloadBits; }
+
+    *out++ = static_cast<uint8_t>(value);
+    return out;
+}
+
+/// Reads one varint from @p cursor, which stops at @p end, into @p value and moves @p cursor past it.
+/// Returns false when the bytes run out before the varint ends.
+inline bool get_varint(const uint8_t*& cursor, const uint8_t* end, uint64_t& value) noexcept {
+    value = 0;
+
+    for (unsigned shift = 0; cursor < end; shift += kVarintPayloadBits) {
+        const uint8_t byte = *cursor++;
+
+        value |= uint64_t(byte & kVarintPayloadMask) << shift;
+
+        if (!(byte & kVarintMore)) return true;
+    }
+
+    return false;
+}
+
 static_assert(word_index(130) == 2 && bit_offset(130) == 2, "bit 130 is bit 2 of word 2");
 static_assert(words_for_bits(64) == 1 && words_for_bits(65) == 2, "partial words round up");
 

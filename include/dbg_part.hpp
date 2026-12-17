@@ -191,6 +191,8 @@ public:
           kmask_(kmer_mask(kmer_len)), frag_writers_(nthreads), scratch_(nthreads) {
         if (kmer_len > kDbgMaxK) throw std::invalid_argument("partitioned compaction needs k <= 31");
 
+        if (nthreads > kMaxEndThreads) throw std::invalid_argument("partitioned compaction runs at most " + std::to_string(kMaxEndThreads) + " threads");
+
         ends_ = std::make_unique<spill::BucketSpill<EndRec>>(nthreads_, kEndBuckets, budget_, dir_);
 
         if (filter_) claims_ = std::make_unique<spill::BucketSpill<ClaimRec>>(nthreads_, kEndBuckets, budget_, dir_);
@@ -251,7 +253,14 @@ public:
     std::unique_ptr<PartUnitigs> finish(PhaseTimer& timer);
 
 private:
-    static constexpr std::size_t kEndBuckets = 4096;              // end / claim buckets
+    static constexpr unsigned kEndBucketBits = 12;
+    static constexpr std::size_t kEndBuckets = std::size_t(1) << kEndBucketBits;   // end / claim buckets
+    /// An end record's word holds its key's mix64 image above kEndTagBits of thread id and side.
+    /// The bucket index already fixes the image's low kEndBucketBits, so dropping them leaves exactly room for the tag.
+    static constexpr unsigned kEndThreadBits = 11;
+    static constexpr unsigned kEndTagBits = kEndThreadBits + 1;
+    static constexpr unsigned kMaxEndThreads = 1u << kEndThreadBits;
+    static_assert(kEndTagBits == kEndBucketBits, "the thread id and side fill the bucket bits");
     static constexpr uint64_t kBucketSeed = 0x51ED270B0A3C4E1DULL;
     static constexpr uint64_t kFibonacciMultiplier = kGoldenRatio64;
     /// Fragment f has ends 2f (left) and 2f + 1 (right).
@@ -262,10 +271,9 @@ private:
     static constexpr std::size_t kEndsPerEdge = 2;
     /// The local node index keeps its load at or below one half.
     static constexpr std::size_t kIndexLoadDen = 2;
-    /// Fragment record header, a u32 k-mer count and a u64 coverage.
-    static constexpr std::size_t kFragHeaderBytes = 12;
-    /// Byte offset of the coverage in a fragment header, after the u32 k-mer count.
-    static constexpr std::size_t kFragCovOffset = sizeof(uint32_t);
+    /// A fragment record starts with two varints, its k-mer count and its coverage minus that count.
+    /// Every solid k-mer counts at least once, so the difference is never negative and on a genome it is nearly always 0.
+    static constexpr std::size_t kFragHeaderMaxBytes = 2 * kMaxVarintBytes;
     /// Fragment and unitig ids are 31- and 32-bit, so these counts are out of range.
     static constexpr uint64_t kMaxFragments = uint64_t(1) << 31;
     static constexpr uint64_t kMaxUnitigs = uint64_t(1) << 32;
@@ -280,7 +288,9 @@ private:
     /// Smallest per-partition index size, in slots.
     static constexpr std::size_t kMinIndexSlots = 16;
 
-    struct __attribute__((packed)) EndRec { uint64_t key; uint32_t local; uint16_t tid; uint8_t side; };
+    /// An open end as 12 bytes, the tagged mix64 image of its key (kEndTagBits) and its fragment's index in the thread.
+    /// mix64 is a bijection, so two ends share an image exactly when they share a key.
+    struct __attribute__((packed)) EndRec { uint64_t word; uint32_t local; };
     struct __attribute__((packed)) ClaimRec { uint64_t key; uint32_t part; };
     /// One thread's fragments, records of [u32 nk][u64 cov][packed bases] kept in memory up to the budget and then appended to its spill file in chunks.
     struct FragWriter {
@@ -299,6 +309,17 @@ private:
     };
 
     std::size_t bucket(uint64_t key) const noexcept { return mix64(key, kBucketSeed) & (kEndBuckets - 1); }
+    static uint64_t end_image(const EndRec& rec) noexcept { return rec.word >> kEndTagBits; }
+    static unsigned end_thread(const EndRec& rec) noexcept { return static_cast<unsigned>(rec.word >> 1) & (kMaxEndThreads - 1); }
+    static unsigned end_side(const EndRec& rec) noexcept { return static_cast<unsigned>(rec.word & 1u); }
+
+    /// Files the open end on @p side of fragment @p local under its edge key @p key.
+    void add_end(unsigned tid, uint64_t key, uint32_t local, unsigned side) {
+        const uint64_t mixed = mix64(key, kBucketSeed);
+        const uint64_t tag = uint64_t(tid) << 1 | side;
+
+        ends_->add(tid, mixed & (kEndBuckets - 1), EndRec{(mixed >> kEndBucketBits) << kEndTagBits | tag, local});
+    }
     uint64_t revcomp(uint64_t kmer) const noexcept { return reverse_complement(kmer, kmer_len_); }
     uint64_t canon(uint64_t kmer) const noexcept { const uint64_t rev = revcomp(kmer); return kmer < rev ? kmer : rev; }
 
@@ -342,17 +363,21 @@ inline void PartBuilder::emit(unsigned tid, const std::vector<uint8_t>& seq, uin
     const std::size_t start = writer.mem.size();
     const std::size_t nbytes = packed_bytes_for(seq.size());
 
-    writer.mem.resize(start + kFragHeaderBytes + nbytes, 0);
-    std::memcpy(writer.mem.data() + start, &nkmers, sizeof(uint32_t));
-    std::memcpy(writer.mem.data() + start + kFragCovOffset, &cov, sizeof(uint64_t));
-    uint8_t* dst = writer.mem.data() + start + kFragHeaderBytes;
+    if (cov < nkmers) throw std::logic_error("partitioned compaction: a fragment's coverage is below its k-mer count");
+
+    uint8_t header[kFragHeaderMaxBytes];
+    const std::size_t header_bytes = static_cast<std::size_t>(put_varint(put_varint(header, nkmers), cov - nkmers) - header);
+
+    writer.mem.resize(start + header_bytes + nbytes, 0);
+    std::memcpy(writer.mem.data() + start, header, header_bytes);
+    uint8_t* dst = writer.mem.data() + start + header_bytes;
 
     for (std::size_t i = 0; i < seq.size(); ++i) dst[packed_byte(i)] |= static_cast<uint8_t>(seq[i] << packed_shift(i));
 
     // Filing open ends by key lets the glue step pair them across partitions.
-    if (open_l) ends_->add(tid, bucket(key_l), EndRec{key_l, local, static_cast<uint16_t>(tid), 0});
+    if (open_l) add_end(tid, key_l, local, 0);
 
-    if (open_r) ends_->add(tid, bucket(key_r), EndRec{key_r, local, static_cast<uint16_t>(tid), 1});
+    if (open_r) add_end(tid, key_r, local, 1);
 
     // Over budget, fragments move to this thread's spill file.
     if (writer.mem.size() > budget_) {
@@ -627,20 +652,21 @@ inline std::unique_ptr<PartUnitigs> PartBuilder::finish(PhaseTimer& timer) {
                 if (bucket + num_threads < kEndBuckets) ends_->will_need(bucket + num_threads);
 
                 ends_->load(bucket, ends);
-                std::sort(ends.begin(), ends.end(), [](const EndRec& lhs, const EndRec& rhs) {
-                    const uint64_t lhs_key = lhs.key, rhs_key = rhs.key; return lhs_key < rhs_key; });
+                std::sort(ends.begin(), ends.end(), [](const EndRec& lhs, const EndRec& rhs) { return end_image(lhs) < end_image(rhs); });
                 for (std::size_t run_start = 0; run_start < ends.size();) {
                     std::size_t run_end = run_start + 1;
 
-                    while (run_end < ends.size() && ends[run_end].key == ends[run_start].key) ++run_end;
+                    while (run_end < ends.size() && end_image(ends[run_end]) == end_image(ends[run_start])) ++run_end;
 
                     if (run_end - run_start > kEndsPerEdge) throw std::logic_error("partitioned compaction: an edge with three open ends");
 
                     // Two ends sharing a key face each other across a partition boundary.
                     // An end key that occurs once has no partner across partitions and remains a free end of a chain.
                     if (run_end - run_start == kEndsPerEdge) {
-                        const uint32_t end_a = static_cast<uint32_t>((base[ends[run_start].tid] + ends[run_start].local) * kEndsPerFragment + ends[run_start].side);
-                        const uint32_t end_b = static_cast<uint32_t>((base[ends[run_start + 1].tid] + ends[run_start + 1].local) * kEndsPerFragment + ends[run_start + 1].side);
+                        const EndRec& rec_a = ends[run_start];
+                        const EndRec& rec_b = ends[run_start + 1];
+                        const uint32_t end_a = static_cast<uint32_t>((base[end_thread(rec_a)] + rec_a.local) * kEndsPerFragment + end_side(rec_a));
+                        const uint32_t end_b = static_cast<uint32_t>((base[end_thread(rec_b)] + rec_b.local) * kEndsPerFragment + end_side(rec_b));
 
                         link[end_a] = end_b; link[end_b] = end_a;
                     }
@@ -887,12 +913,16 @@ inline std::unique_ptr<PartUnitigs> PartBuilder::finish(PhaseTimer& timer) {
             std::size_t offset = 0;
 
             while (offset < len) {
-                uint32_t nkmers; uint64_t frag_cov;
+                const uint8_t* cursor = data + offset;
+                uint64_t nkmers64 = 0, extra_cov = 0;
 
-                std::memcpy(&nkmers, data + offset, sizeof(uint32_t));
-                std::memcpy(&frag_cov, data + offset + kFragCovOffset, sizeof(uint64_t));
+                if (!get_varint(cursor, data + len, nkmers64) || !get_varint(cursor, data + len, extra_cov))
+                    throw std::runtime_error("spill file corrupt (fragment header)");
+
+                const uint32_t nkmers = static_cast<uint32_t>(nkmers64);
+                const uint64_t frag_cov = nkmers64 + extra_cov;
                 const uint32_t frag_len = nkmers + kmer_len - 1;
-                const uint8_t* packed = data + offset + kFragHeaderBytes;
+                const uint8_t* packed = cursor;
                 const uint64_t frag = base[thread_idx] + frag_idx;
                 const uint32_t* link_words = words(frag);
                 const uint64_t uid = link_words[0];
@@ -923,7 +953,7 @@ inline std::unique_ptr<PartUnitigs> PartBuilder::finish(PhaseTimer& timer) {
 
                 if (acc) __atomic_fetch_or(&arena_words[(pos - 1) / kBasesPerWord], acc, __ATOMIC_RELAXED);
 
-                offset += kFragHeaderBytes + packed_bytes_for(frag_len);
+                offset = static_cast<std::size_t>(packed - data) + packed_bytes_for(frag_len);
                 ++frag_idx;
             }
         };
@@ -932,6 +962,8 @@ inline std::unique_ptr<PartUnitigs> PartBuilder::finish(PhaseTimer& timer) {
         for (const auto& chunk : writer.chunks) {
             buf.resize(chunk.second);
             writer.file.read(chunk.first, chunk.second, buf.data());
+            // Assembly reads each chunk once, so its pages can go before writeback reaches them.
+            writer.file.punch(chunk.first, chunk.second);
             parse(buf.data(), buf.size());
         }
 

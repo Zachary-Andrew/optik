@@ -70,9 +70,6 @@ constexpr std::size_t kMaxRecordBases = 1000;
 constexpr unsigned kHdrLenMask = 0x3FFu, kHdrFlagShift = 10, kHdrCodeShift = 12;
 constexpr unsigned kLeftFlank = 1u, kRightFlank = 2u, kHdrFlagMask = kLeftFlank | kRightFlank;
 constexpr std::size_t kHdrBytes = 2;
-/// Spilled solid lists use LEB128 varints, seven payload bits per byte with the high bit set while more bytes follow.
-constexpr unsigned kVarintPayloadBits = 7;
-constexpr uint8_t kVarintMore = 0x80, kVarintPayloadMask = 0x7F;
 constexpr std::size_t kSpillHdrBytes = 16;            // on-disk SpillHdr
 constexpr std::size_t kKRecBytes = 13;                // on-disk packed KRec
 /// Bins group runs of partitions, at most 2^kMaxLogBins of them.
@@ -702,11 +699,11 @@ void count_into_graph(const char* fasta_path, std::size_t kmer_len_in,
         sfile[thread_idx].append(iov);
         swbuf[thread_idx].clear();
     };
-    // This is LEB128, seven bits per byte with the high bit set while more bytes follow.
-    auto put_varint = [](std::vector<uint8_t>& out, uint64_t value) {
-        while (value >= kVarintMore) { out.push_back(static_cast<uint8_t>(value | kVarintMore)); value >>= kVarintPayloadBits; }
+    // Solid lists are written as varints (bits.hpp), staged in a small buffer and then appended.
+    auto put = [](std::vector<uint8_t>& out, uint64_t value) {
+        uint8_t staged[kMaxVarintBytes];
 
-        out.push_back(static_cast<uint8_t>(value));
+        out.insert(out.end(), staged, put_varint(staged, value));
     };
     auto save_nodes = [&](unsigned thread_idx, std::size_t part, std::vector<PartNode>& nodes) {
         if (nodes.empty()) return;
@@ -721,9 +718,9 @@ void count_into_graph(const char* fasta_path, std::size_t kmer_len_in,
 
         // Sorted keys make the deltas small, so most of them fit in one or two varint bytes.
         for (const PartNode& node : nodes) {
-            put_varint(out, node.key - prev);
+            put(out, node.key - prev);
             prev = node.key;
-            put_varint(out, node.cnt);
+            put(out, node.cnt);
             out.push_back(static_cast<uint8_t>(node.edge_mask));
         }
 
@@ -1170,17 +1167,11 @@ void count_into_graph(const char* fasta_path, std::size_t kmer_len_in,
                             const uint8_t* cursor = enc.data();
                             const uint8_t* const end_ptr = cursor + ref.bytes;
                             auto get = [&]() {
-                                uint64_t value = 0;
+                                uint64_t value;
 
-                                for (unsigned shift = 0; cursor < end_ptr; shift += kVarintPayloadBits) {
-                                    const uint8_t byte = *cursor++;
+                                if (!get_varint(cursor, end_ptr, value)) throw std::runtime_error("spill file corrupt (solid list)");
 
-                                    value |= uint64_t(byte & kVarintPayloadMask) << shift;
-
-                                    if (!(byte & kVarintMore)) return value;
-                                }
-
-                                throw std::runtime_error("spill file corrupt (solid list)");
+                                return value;
                             };
                             uint64_t key = 0;
 

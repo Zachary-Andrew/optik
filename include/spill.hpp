@@ -294,6 +294,8 @@ public:
         return false;
     }
     /// Moves every record of @p bucket into @p out and releases the bucket's memory.
+    /// Its disk extents are punched as they are read, so pages not yet written back never reach the disk.
+    /// A bucket is therefore loaded once.
     void load(std::size_t bucket, std::vector<Rec>& out) {
         out.clear();
         std::size_t total = 0;
@@ -310,8 +312,11 @@ public:
         for (ThreadBuffers& thread_bufs : threads_) {
             for (const auto& extent : thread_bufs.extents[bucket]) {
                 thread_bufs.file.read(extent.first, extent.second, reinterpret_cast<uint8_t*>(out.data() + filled));
+                thread_bufs.file.punch(extent.first, extent.second);
                 filled += extent.second / sizeof(Rec);
             }
+
+            std::vector<std::pair<uint64_t, uint64_t>>().swap(thread_bufs.extents[bucket]);
 
             std::copy(thread_bufs.buf[bucket].begin(), thread_bufs.buf[bucket].end(), out.begin() + static_cast<std::ptrdiff_t>(filled));
             filled += thread_bufs.buf[bucket].size();
