@@ -240,6 +240,7 @@ public:
         });
         if (err) std::rethrow_exception(err);
 
+        claim_bytes_ = claims_->bytes_spilled();
         claims_.reset();
     }
 
@@ -320,6 +321,8 @@ private:
     std::unique_ptr<spill::BucketSpill<EndRec>> ends_;
     std::unique_ptr<spill::BucketSpill<ClaimRec>> claims_;
     std::unique_ptr<spill::BucketSpill<uint64_t>> invalid_edges_;
+    /// Spill bytes of the claim and end-key streams, kept for the OPTIK_TIMING report after the streams are freed.
+    uint64_t claim_bytes_ = 0, end_bytes_ = 0;
 };
 
 /// Store one fragment, with 2-bit codes @p seq, coverage @p cov and exit @p masks, together with its open ends' keys, spilling the thread's buffer past the budget.
@@ -648,6 +651,7 @@ inline std::unique_ptr<PartUnitigs> PartBuilder::finish(PhaseTimer& timer) {
                 std::vector<EndRec>().swap(ends);
             }
         });
+        end_bytes_ = ends_->bytes_spilled();
         ends_.reset();
     }
     malloc_trim(0);                  // the end-key buckets' freed pages
@@ -934,12 +938,21 @@ inline std::unique_ptr<PartUnitigs> PartBuilder::finish(PhaseTimer& timer) {
         parse(writer.mem.data(), writer.mem.size());
         std::vector<uint8_t>().swap(writer.mem);
     });
+    uint64_t frag_bytes = 0;
+
+    for (const FragWriter& writer : frag_writers_) frag_bytes += writer.file.size();
+
     frag_writers_.clear();
     HugeVec<uint32_t>().swap(link);
 
     if (links_spilled) link_file.punch(0, link_file.size());
 
     timer.lap("part: assemble");
+    timer.spilled("part: fragments", frag_bytes);
+    timer.spilled("part: end keys", end_bytes_);
+    timer.spilled("part: claims", claim_bytes_);
+    timer.spilled("part: invalid edges", invalid_edges_ ? invalid_edges_->bytes_spilled() : 0);
+    timer.spilled("part: link words", link_file.size());
 
     // Orientation, with the smaller oriented end k-mer first, then heads and cycles.
     auto get = [&](uint64_t pos) -> uint8_t { return (arena[packed_byte(pos)] >> packed_shift(pos)) & kBaseMask; };

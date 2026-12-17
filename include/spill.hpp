@@ -330,6 +330,14 @@ public:
 
         return total;
     }
+    /// Bytes appended to the spill files so far, including any later punched out.
+    uint64_t bytes_spilled() const noexcept {
+        uint64_t total = 0;
+
+        for (const ThreadBuffers& thread_bufs : threads_) total += thread_bufs.file.size();
+
+        return total;
+    }
     /// Asks the kernel to read the bucket's on-disk parts ahead of time.
     void will_need(std::size_t bucket) const {
         for (const ThreadBuffers& thread_bufs : threads_) for (const auto& extent : thread_bufs.extents[bucket]) thread_bufs.file.will_need(extent.first, extent.second);

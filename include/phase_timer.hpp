@@ -12,6 +12,7 @@
 #include <chrono>
 #include <sys/resource.h>
 #include <unistd.h>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -44,6 +45,15 @@ struct PhaseTimer {
                      std::chrono::duration<double>(now - last).count(),
                      resident * (sysconf(_SC_PAGESIZE) / kBytesPerMiB), usage.ru_maxrss / kKiBPerMiB);
         last = now;
+    }
+
+    /// Prints the bytes one spill stream appended, punched holes included, so the timing laps can be read against the disk traffic.
+    void spilled(const char* stream, uint64_t bytes) const {
+        if (!enabled) return;
+
+        constexpr double kBytesPerGiB = kBytesPerMiB * kKiBPerMiB;
+
+        std::fprintf(stderr, "[spill]  %-28s %.2f GB\n", stream, bytes / kBytesPerGiB);
     }
 };
 

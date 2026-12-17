@@ -627,6 +627,14 @@ void count_into_graph(const char* fasta_path, std::size_t kmer_len_in,
 
     timer.lap("count: parse + super-k-mers");
 
+    {
+        uint64_t sk_bytes = 0;
+
+        for (const spill::File& file : files) sk_bytes += file.size();
+
+        timer.spilled("count: super-k-mers", sk_bytes);
+    }
+
     // Pass 2 counts each partition in a private cache-sized table.
     // It runs twice, first only to learn how many solid k-mers each partition has (which sizes the graph table exactly), then to insert the solid k-mers straight into their graph slots.
     // Counting a partition is cheap, since it is L2-resident.
@@ -1209,6 +1217,12 @@ void count_into_graph(const char* fasta_path, std::size_t kmer_len_in,
         // The partition buffers were many small vectors, and their freed pages sit in malloc's free lists until handed back.
         malloc_trim(0);
         timer.lap("count: partitions (compaction)");
+
+        uint64_t solid_bytes = 0;
+
+        for (const spill::File& file : sfile) solid_bytes += file.size();
+
+        timer.spilled("count: solid lists", solid_bytes);
         *part = part_builder->finish(timer);
         return;
     }

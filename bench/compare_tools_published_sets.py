@@ -19,6 +19,7 @@ Downloads, input formatting, tool command lines and the mapping evaluators are i
                                                       [--mode parity|optimal|both] [--plan paper]
                                                       [--warmup 1] [--runs 3] [--threads <usable CPUs>]
                                                       [--k-list 15,19,21,23,27,31] [--t-list 1,2,4,8,16]
+                                                      [--merge-from <earlier run>/results.json]
 
 Matched sweeps (--k-list, --t-list) run every tool at the same k and the same thread count, so k = 15 on 1 thread is compared with k = 15 on 1 thread.
 A dataset is rebuilt at a listed k only where its input allows it, which rules out the SSHash 2026 deposits that exist only at k = 31.
@@ -98,6 +99,7 @@ The BiWFA rows use the harness's own alignment timer with the same warmup and ru
 import argparse
 import concurrent.futures
 import datetime
+import json
 import logging
 import os
 import shutil
@@ -307,6 +309,13 @@ def main():
                 "stay in the earlier run's output)",
             )
             sub_parser.add_argument(
+                "--merge-from",
+                default="",
+                help="results.json of an earlier bench run: its rows of the datasets this run "
+                "leaves out are kept, so resuming a run rewrites the results sections whole "
+                "instead of with the new rows alone",
+            )
+            sub_parser.add_argument(
                 "--dry-run", action="store_true", help="print the rounds and exit"
             )
             sub_parser.add_argument(
@@ -414,6 +423,14 @@ def main():
     bench = compare_tools_small_sets.Bench(
         out, args.runs, args.warmup, cap, os.path.join(args.work, "_scratch")
     )
+    if args.merge_from:
+        # report() writes each published_<section> from bench.rows alone, so a resumed run starts from the earlier rows.
+        # The datasets run again drop theirs, since the new rows replace them.
+        rerun = {ds_id for ds_id, _ in todo}
+        with open(args.merge_from) as earlier_file:
+            earlier = json.load(earlier_file)["rows"]
+        bench.rows[:0] = [row for row in earlier if row.get("dataset") not in rerun]
+        print(f"merged {len(bench.rows)} rows of {args.merge_from} ({len(earlier) - len(bench.rows)} of rerun datasets dropped)")
     for ds_id, dataset in todo:
         if (
             not os.path.exists(os.path.join(DATA_ROOT.path, ds_id, "PROVENANCE.json"))

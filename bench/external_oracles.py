@@ -5,6 +5,7 @@ KMC 3 provides k-mer sets, counts and set operations, Picard ValidateSamFile che
 compare_tools_small_sets.py re-exports these helpers, so the published-sets bench reaches them as pb.<name>.
 """
 
+import functools
 import json
 import os
 import re
@@ -32,6 +33,13 @@ KMC_HITS_MEM_GB = 4
 KMC_CAP_HEADROOM_GB = 4
 # Picard error lines quoted in a failed check
 PICARD_ERRORS_SHOWN = 4
+# JDK 22+ prints a restricted-method warning on stderr when Picard's GKL loads its native library.
+# Granting native access through JDK_JAVA_OPTIONS stops it, for picard.jar and for a picard wrapper alike.
+# Older JVMs refuse the option and exit, so it is passed only from NATIVE_ACCESS_WARNS_FROM on.
+JVM_NATIVE_ACCESS = "--enable-native-access=ALL-UNNAMED"
+NATIVE_ACCESS_WARNS_FROM = 22
+# The JVM's own warnings read "WARNING: text", while Picard's report writes "WARNING:TYPE" and htsjdk's log "WARNING\t".
+JVM_WARNING_PREFIX = "WARNING: "
 
 # A k-mer that occurs twice in one tool's unitigs is a duplicate.
 DUPLICATE_MIN_COUNT = 2
@@ -73,6 +81,24 @@ def picard_cmd():
     return (
         ["java", "-jar", jar] if os.path.exists(jar) and shutil.which("java") else None
     )
+
+
+@functools.cache
+def java_major():
+    """Major version of the java on PATH, or 0 when it is missing or its banner does not parse."""
+    if not shutil.which("java"):
+        return 0
+    banner = subprocess.run(["java", "-version"], capture_output=True, text=True, check=False).stderr
+    # Banners read 'version "1.8.0_x"' up to Java 8 and 'version "21.0.2"' after it.
+    found = re.search(r'version "(?:1\.)?(\d+)', banner)
+    return int(found.group(1)) if found else 0
+
+
+def picard_env():
+    """The environment Picard runs in, with native access granted where the JVM would warn without it."""
+    if java_major() < NATIVE_ACCESS_WARNS_FROM:
+        return None
+    return {**os.environ, "JDK_JAVA_OPTIONS": JVM_NATIVE_ACCESS}
 
 
 def kmc_db(inputs, kmer_len, cutoff, out, threads, fasta_multi=True, mem_gb=KMC_DEFAULT_MEM_GB, canonical=True):
@@ -351,6 +377,7 @@ def external_sam_checks(sam, ref):
             capture_output=True,
             text=True,
             check=False,
+            env=picard_env(),
         )
         errs = [
             line
@@ -358,6 +385,8 @@ def external_sam_checks(sam, ref):
             if line.startswith(("ERROR", "WARNING"))
             # ValidateSamFile is run without -R, so its NM warning is about the missing reference rather than the SAM.
             and "NM validation cannot be performed" not in line
+            # A JVM notice that slips past JVM_NATIVE_ACCESS says nothing about the SAM.
+            and not line.startswith(JVM_WARNING_PREFIX)
         ]
         if errs:
             passed = False
