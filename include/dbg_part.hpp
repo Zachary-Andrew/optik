@@ -963,7 +963,7 @@ inline std::unique_ptr<PartUnitigs> PartBuilder::finish(PhaseTimer& timer) {
             buf.resize(chunk.second);
             writer.file.read(chunk.first, chunk.second, buf.data());
             // Assembly reads each chunk once, so its pages can go before writeback reaches them.
-            writer.file.punch(chunk.first, chunk.second);
+            writer.file.punch_aligned(chunk.first, chunk.second);
             parse(buf.data(), buf.size());
         }
 

@@ -63,6 +63,10 @@ inline constexpr char kCgroupV2Prefix[] = "0::";
 inline constexpr std::size_t kCgroupV2PrefixLen = sizeof(kCgroupV2Prefix) - 1;
 inline constexpr mode_t kSpillFileMode = 0600;   // owner read/write only
 inline constexpr int kNoFd = -1;
+/// punch_aligned() frees whole 4 KiB blocks only, because a punch that ends inside a block zero-fills the rest of it.
+inline constexpr uint64_t kPunchAlignBytes = 4096;
+/// Each punch opens a journal transaction, so spans under 1 MiB are left for close() to free.
+inline constexpr uint64_t kMinPunchBytes = uint64_t(1) << 20;
 /// /proc/meminfo labels its values "kB", but they are binary kilobytes.
 inline constexpr uint64_t kBytesPerMeminfoKb = 1024;
 
@@ -257,6 +261,14 @@ public:
             (void)::fallocate(file_desc_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
                               static_cast<off_t>(off), static_cast<off_t>(len));
     }
+    /// Like punch(), limited to the whole blocks inside [off, off + len) and skipped below kMinPunchBytes.
+    /// Bucket extents of a few KiB would otherwise cost one syscall and a zero-filled block edge each.
+    void punch_aligned(uint64_t off, uint64_t len) const {
+        const uint64_t first = (off + kPunchAlignBytes - 1) / kPunchAlignBytes * kPunchAlignBytes;
+        const uint64_t last = (off + len) / kPunchAlignBytes * kPunchAlignBytes;
+
+        if (last > first && last - first >= kMinPunchBytes) punch(first, last - first);
+    }
     void will_need(uint64_t off, uint64_t len) const {
         if (file_desc_ >= 0) ::posix_fadvise(file_desc_, static_cast<off_t>(off), static_cast<off_t>(len), POSIX_FADV_WILLNEED);
     }
@@ -294,8 +306,8 @@ public:
         return false;
     }
     /// Moves every record of @p bucket into @p out and releases the bucket's memory.
-    /// Its disk extents are punched as they are read, so pages not yet written back never reach the disk.
-    /// A bucket is therefore loaded once.
+    /// Extents of at least kMinPunchBytes are punched as they are read, so their pages not yet written back never reach the disk.
+    /// A bucket is therefore loaded once, since a second load would read the punched holes as zeros.
     void load(std::size_t bucket, std::vector<Rec>& out) {
         out.clear();
         std::size_t total = 0;
@@ -312,11 +324,11 @@ public:
         for (ThreadBuffers& thread_bufs : threads_) {
             for (const auto& extent : thread_bufs.extents[bucket]) {
                 thread_bufs.file.read(extent.first, extent.second, reinterpret_cast<uint8_t*>(out.data() + filled));
-                thread_bufs.file.punch(extent.first, extent.second);
+                thread_bufs.file.punch_aligned(extent.first, extent.second);
                 filled += extent.second / sizeof(Rec);
             }
 
-            std::vector<std::pair<uint64_t, uint64_t>>().swap(thread_bufs.extents[bucket]);
+            // The extent list stays, because another thread may be walking it in will_need() for its next bucket.
 
             std::copy(thread_bufs.buf[bucket].begin(), thread_bufs.buf[bucket].end(), out.begin() + static_cast<std::ptrdiff_t>(filled));
             filled += thread_bufs.buf[bucket].size();
